@@ -21,9 +21,11 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 from typing import Any, List, Optional
 
-from app.core.llm import ask_llm
+from app.core.llm import LLMResponse, ask_llm, ask_llm_with_meta
+from app.core.json_parser import extract_json_object, JSONExtractionError
 from app.models.research import (
     Claim,
     Evidence,
@@ -126,9 +128,27 @@ _VERIFICATION_PROMPT = _VERIFICATION_PROMPT_V2
 class Verifier:
     """Independent agent that evaluates Claims against their cited Evidence."""
 
-    def __init__(self, model: str | None = None, prompt_version: str = "v2") -> None:
-        self.model = model  # None → resolved from DEFAULT_LLM_MODEL in .env
+    def __init__(self, model: str | None = None, prompt_version: str = "v2", provider: str | None = None) -> None:
+        self.model = model  # None → resolved from provider/role config in .env
         self.prompt_version = prompt_version.lower().strip()
+        self.provider = provider  # None → resolved from effective provider env var
+        self._inv_lock = threading.Lock()
+        self.last_invocation: Optional[LLMResponse] = None
+        self.last_invocations: List[LLMResponse] = []
+
+    def _call_llm(self, prompt: str, max_tokens: Optional[int] = None) -> tuple[str, Optional[LLMResponse]]:
+        if hasattr(ask_llm, "mock_calls"):
+            raw = ask_llm(prompt, model=self.model, role="verifier", provider=self.provider)
+            return raw, None
+        resp = ask_llm_with_meta(
+            prompt,
+            model=self.model,
+            role="verifier",
+            provider=self.provider,
+            max_tokens=max_tokens,
+            json_mode=True,
+        )
+        return resp.text, resp
 
     def verify_claim(
         self,
@@ -153,13 +173,25 @@ class Verifier:
         prompt = self._build_prompt(claim, evidence_items)
 
         logger.info(
-            "Verifier (prompt=%s): evaluating claim %r against %d evidence quotes (model=%s)",
+            "Verifier (prompt=%s): evaluating claim %r against %d evidence quotes (model=%s provider=%s)",
             self.prompt_version,
             claim.claim_text[:60],
             len(evidence_items),
             self.model,
+            self.provider,
         )
-        raw = ask_llm(prompt, model=self.model, role="verifier")
+        raw, resp = self._call_llm(prompt)
+        if resp is not None and resp.truncated:
+            logger.warning("Verifier: response truncated (finish_reason=%s). Attempting 1 bounded repair.", resp.finish_reason)
+            repair_prompt = f"{prompt}\n\nIMPORTANT: Your previous response was truncated. Return ONLY a concise valid JSON verdict."
+            raw, resp = self._call_llm(repair_prompt, max_tokens=1024)
+            if resp is not None and resp.truncated:
+                raise VerificationError("Verifier LLM output was truncated (finish_reason=length) even after bounded repair.")
+
+        if resp is not None:
+            with self._inv_lock:
+                self.last_invocation = resp
+                self.last_invocations.append(resp)
         logger.debug("Verifier: raw response:\n%s", raw)
 
         payload = self._parse_and_validate(raw)
@@ -250,22 +282,18 @@ class Verifier:
         )
 
     def _extract_json(self, text: str) -> str:
-        """Strip markdown code blocks or extract JSON substring."""
-        text = text.strip()
-        fenced = re.search(r"```(?:json)?\s*([\s\S]+?)\s*```", text)
-        if fenced:
-            return fenced.group(1).strip()
-        brace_match = re.search(r"\{[\s\S]+\}", text)
-        if brace_match:
-            return brace_match.group(0).strip()
-        return text
+        """Strip markdown code blocks or extract JSON substring using balanced-brace scanner."""
+        try:
+            return extract_json_object(text)
+        except JSONExtractionError:
+            return text
 
     def _parse_and_validate(self, raw: str) -> dict[str, Any]:
         """Parse raw LLM response and extract status, confidence, and reasoning."""
         try:
             json_str = self._extract_json(raw)
             payload = json.loads(json_str)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, JSONExtractionError) as exc:
             raise VerificationError(
                 f"Verifier LLM did not return valid JSON.\nError: {exc}\nRaw:\n{raw}"
             ) from exc

@@ -16,7 +16,7 @@ import uuid
 from typing import Dict, List, Optional, Set
 
 from app.core.provenance import normalize_text, verify_quote_in_text
-from app.models.research import Claim, Evidence, ResearchResult, Source
+from app.models.research import Claim, Evidence, ResearchResult, ResearchTask, Source
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 def merge_research_results(
     results: List[ResearchResult],
     plan_id: str,
+    tasks: Optional[List[ResearchTask]] = None,
 ) -> ResearchResult:
     """Consolidate multiple ResearchResult artifacts into one deduplicated result.
 
@@ -59,6 +60,8 @@ def merge_research_results(
 
             if matched_id:
                 source_id_remap[src.id] = matched_id
+                existing = next(item for item in surviving_sources if item.id == matched_id)
+                existing.contributor_task_ids = list(dict.fromkeys(existing.contributor_task_ids + src.contributor_task_ids))
             else:
                 surviving_sources.append(src)
                 source_id_remap[src.id] = src.id
@@ -84,6 +87,8 @@ def merge_research_results(
             if key in seen_quotes:
                 surviving_id = seen_quotes[key]
                 evidence_id_remap[ev.id] = surviving_id
+                existing = next(item for item in surviving_evidence if item.id == surviving_id)
+                existing.contributor_task_ids = list(dict.fromkeys(existing.contributor_task_ids + ev.contributor_task_ids))
             else:
                 ev.source_id = remapped_src_id
                 surviving_evidence.append(ev)
@@ -113,6 +118,7 @@ def merge_research_results(
                 combined_eids = list(dict.fromkeys(existing.evidence_ids + remapped_eids))
                 existing.evidence_ids = combined_eids
                 existing.confidence = round(max(existing.confidence, cl.confidence), 3)
+                existing.contributor_task_ids = list(dict.fromkeys(existing.contributor_task_ids + cl.contributor_task_ids))
             else:
                 cl.evidence_ids = list(dict.fromkeys(remapped_eids))
                 surviving_claims.append(cl)
@@ -123,6 +129,7 @@ def merge_research_results(
         sources=surviving_sources,
         evidence=surviving_evidence,
         claims=surviving_claims,
+        tasks=tasks or [],
     )
 
     logger.info(

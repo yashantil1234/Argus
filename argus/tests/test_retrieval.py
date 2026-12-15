@@ -71,6 +71,62 @@ def test_search_web_parses_results():
     assert "PAM binding" in results[0]["snippet"]
 
 
+def test_search_web_falls_back_to_wikipedia_when_duckduckgo_fails():
+    from app.tools.web_search import _SEARCH_MANAGER
+
+    mock_wiki_resp = MagicMock()
+    mock_wiki_resp.status_code = 200
+    mock_wiki_resp.json.return_value = {
+        "query": {
+            "search": [
+                {
+                    "title": "El Niño",
+                    "snippet": "<span>El Niño</span> is the warm phase of the El Niño-Southern Oscillation.",
+                }
+            ]
+        }
+    }
+
+    def fake_get(url, *args, **kwargs):
+        if "wikipedia.org" in url:
+            return mock_wiki_resp
+        raise Exception("Connection failed")
+
+    with patch("app.tools.web_search.httpx.post", side_effect=Exception("DuckDuckGo blocked/down")), \
+         patch("app.tools.web_search.httpx.get", side_effect=fake_get):
+        results = search_web("El Niño", max_results=1)
+
+    assert len(results) == 1
+    assert results[0]["title"] == "El Niño"
+    assert "warm phase" in results[0]["snippet"]
+    assert "https://en.wikipedia.org/wiki/El_Ni" in results[0]["url"]
+
+
+def test_search_web_rotates_brave_api_when_key_present(monkeypatch):
+    monkeypatch.setenv("BRAVE_API_KEY", "test-brave-key")
+
+    mock_brave_resp = MagicMock()
+    mock_brave_resp.status_code = 200
+    mock_brave_resp.json.return_value = {
+        "web": {
+            "results": [
+                {
+                    "title": "Brave Climate Result",
+                    "url": "https://example.org/climate",
+                    "description": "Climate research summary",
+                }
+            ]
+        }
+    }
+
+    with patch("app.tools.web_search.httpx.get", return_value=mock_brave_resp):
+        results = search_web("Climate change", max_results=1)
+
+    assert len(results) == 1
+    assert results[0]["title"] == "Brave Climate Result"
+    assert results[0]["url"] == "https://example.org/climate"
+
+
 # ---------------------------------------------------------------------------
 # 3. fetch_page_content stripping and truncation
 # ---------------------------------------------------------------------------

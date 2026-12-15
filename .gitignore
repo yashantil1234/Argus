@@ -1,0 +1,10 @@
+# Local environments and test scratch space
+venv/
+argus/.pytest-*/
+argus/data/uploads/
+argus/data/cache/
+
+# Frontend generated dependencies and build output
+frontend/node_modules/
+frontend/dist/
+frontend/.env

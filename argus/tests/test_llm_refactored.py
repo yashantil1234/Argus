@@ -261,7 +261,7 @@ class TestRetryBeforeFallback:
         client = MagicMock(spec=BaseLLMClient)
         client.provider_name.return_value = "gemini"
         client.complete_with_meta.side_effect = _TransientError(
-            "429 Resource has been exhausted: check your quota or billing"
+            "429 You have exceeded your current quota. Please check your plan and billing details."
         )
 
         with patch("time.sleep") as mock_sleep:
@@ -479,3 +479,108 @@ class TestBackwardCompatibility:
             # Error references the env var name, not the raw key
             assert "GROQ_API_KEY" in str(exc_info.value)
             assert secret_key not in str(exc_info.value)
+
+
+# =============================================================================
+# 19. Model-level fallback (same provider, different model)
+# =============================================================================
+
+class TestModelLevelFallback:
+    """Model-level fallback: when the primary model is rate-limited the pool
+    retries with GROQ_FALLBACK_MODEL / GEMINI_FALLBACK_MODEL before escalating
+    to a different provider."""
+
+    def test_resolve_fallback_model_reads_env(self, monkeypatch):
+        """_resolve_fallback_model returns the env value when set and compatible."""
+        from app.core.llm import _resolve_fallback_model
+        monkeypatch.setenv("GROQ_FALLBACK_MODEL", "llama-3.3-70b-versatile")
+        with patch("app.core.provider_registry.ProviderRegistry.is_model_compatible", return_value=True):
+            result = _resolve_fallback_model("groq")
+        assert result == "llama-3.3-70b-versatile"
+
+    def test_resolve_fallback_model_returns_none_when_unset(self, monkeypatch):
+        """_resolve_fallback_model returns None when env var is not configured."""
+        from app.core.llm import _resolve_fallback_model
+        monkeypatch.delenv("GROQ_FALLBACK_MODEL", raising=False)
+        result = _resolve_fallback_model("groq")
+        assert result is None
+
+    def test_resolve_fallback_model_returns_none_for_unknown_provider(self, monkeypatch):
+        """_resolve_fallback_model returns None for providers with no fallback env var."""
+        from app.core.llm import _resolve_fallback_model
+        result = _resolve_fallback_model("unknown_provider")
+        assert result is None
+
+    def test_pool_uses_fallback_model_on_primary_model_rate_limit(self, monkeypatch):
+        """When primary model hits a 429, pool retries with the fallback model (same provider/key)."""
+        monkeypatch.setenv("LLM_PROVIDER", "groq")
+        monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-20b")
+        monkeypatch.setenv("GROQ_FALLBACK_MODEL", "llama-3.3-70b-versatile")
+        monkeypatch.delenv("LLM_FALLBACK_PROVIDER", raising=False)
+        monkeypatch.setenv("STRICT_LLM", "false")
+
+        fallback_response = LLMResponse(
+            text="Fallback model answer",
+            provider="groq",
+            model="llama-3.3-70b-versatile",
+        )
+
+        # _build_client is called twice by the pool: once for primary, once for model fallback
+        call_count = {"n": 0}
+
+        def fake_build_client(provider, api_key=None):
+            client = MagicMock(spec=BaseLLMClient)
+            client.provider_name.return_value = provider
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                # Primary client: raise 429 on the primary model only
+                def side_effect(prompt, model, **kwargs):
+                    if model == "openai/gpt-oss-20b":
+                        raise _TransientError("429 Rate limit on openai/gpt-oss-20b. Try again in 1s.")
+                    return fallback_response
+                client.complete_with_meta.side_effect = side_effect
+            else:
+                # Model-fallback client: succeeds on llama-3.3-70b-versatile
+                client.complete_with_meta.return_value = fallback_response
+            return client
+
+        with patch("app.core.llm._build_client", side_effect=fake_build_client), \
+             patch("app.core.llm._resolve_fallback_model", return_value="llama-3.3-70b-versatile"), \
+             patch("app.core.llm._resolve_model", return_value="openai/gpt-oss-20b"), \
+             patch("time.sleep"):
+            resp = ask_llm_with_meta("Research question", provider="groq")
+
+        assert resp.text == "Fallback model answer"
+        assert resp.fallback_used is True
+        assert "openai/gpt-oss-20b" in resp.fallback_from
+
+    def test_pool_escalates_to_provider_fallback_when_both_models_fail(self, monkeypatch):
+        """When both primary AND fallback models fail, pool escalates to LLM_FALLBACK_PROVIDER."""
+        monkeypatch.setenv("LLM_PROVIDER", "groq")
+        monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-20b")
+        monkeypatch.setenv("GROQ_FALLBACK_MODEL", "llama-3.3-70b-versatile")
+        monkeypatch.setenv("LLM_FALLBACK_PROVIDER", "gemini")
+        monkeypatch.setenv("STRICT_LLM", "false")
+
+        groq_client = MagicMock(spec=BaseLLMClient)
+        groq_client.provider_name.return_value = "groq"
+        groq_client.complete_with_meta.side_effect = _TransientError("429 All Groq models exhausted")
+
+        gemini_client = MagicMock(spec=BaseLLMClient)
+        gemini_client.provider_name.return_value = "gemini"
+        gemini_response = LLMResponse(text="Gemini saved the day", provider="gemini", model="gemini-3.8-flash")
+        gemini_client.complete_with_meta.return_value = gemini_response
+
+        def build_client(provider, api_key=None):
+            if provider == "groq":
+                return groq_client
+            return gemini_client
+
+        with patch("app.core.llm._build_client", side_effect=build_client), \
+             patch("app.core.llm._resolve_fallback_model", return_value="llama-3.3-70b-versatile"), \
+             patch("app.core.llm._resolve_model", side_effect=lambda p, *a, **kw: "openai/gpt-oss-20b" if p == "groq" else "gemini-3.8-flash"), \
+             patch("time.sleep"):
+            resp = ask_llm_with_meta("Research question", provider="groq")
+
+        assert resp.text == "Gemini saved the day"
+        assert resp.fallback_used is True

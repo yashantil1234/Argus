@@ -9,10 +9,8 @@ load_dotenv(dotenv_path=env_path)
 
 
 def main() -> None:
-    app_name = os.getenv("APP_NAME", "Argus")
-    app_env = os.getenv("APP_ENV", "development")
-    print(f"Starting {app_name} in {app_env} mode...")
-    print("Argus autonomous research environment initialized successfully.")
+    import uvicorn
+    uvicorn.run("app.server:app", host=os.getenv("HOST", "127.0.0.1"), port=int(os.getenv("PORT", "8000")), reload=os.getenv("DEBUG", "true").lower() == "true")
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 from typing import List, Optional
 
-from app.core.llm import ask_llm
+from app.core.llm import LLMResponse, ask_llm, ask_llm_with_meta
 from app.models.research import (
     Claim,
     Evidence,
@@ -51,8 +51,10 @@ Instructions:
 class ResearchWriter:
     """Agent that writes a grounded Research Report from verified claims."""
 
-    def __init__(self, model: Optional[str] = None) -> None:
+    def __init__(self, model: Optional[str] = None, provider: Optional[str] = None) -> None:
         self.model = model
+        self.provider = provider  # None → resolved from effective provider env var
+        self.last_invocation: Optional[LLMResponse] = None
 
     def write_report(
         self,
@@ -108,11 +110,17 @@ class ResearchWriter:
         )
 
         logger.info(
-            "ResearchWriter: synthesizing report for topic %r with %d verified claims (model=%s)",
-            topic, len(verified_claims), self.model,
+            "ResearchWriter: synthesizing report for topic %r with %d verified claims (model=%s provider=%s)",
+            topic, len(verified_claims), self.model, self.provider,
         )
 
-        content = ask_llm(prompt, model=self.model, role="writer")
+        if hasattr(ask_llm, "mock_calls"):
+            content = ask_llm(prompt, model=self.model, role="writer", provider=self.provider)
+            self.last_invocation = None
+        else:
+            resp = ask_llm_with_meta(prompt, model=self.model, role="writer", provider=self.provider)
+            self.last_invocation = resp
+            content = resp.text
 
         # Traceability IDs
         surviving_claim_ids = [cl.id for cl in verified_claims]

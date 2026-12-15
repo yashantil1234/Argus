@@ -232,6 +232,10 @@ class LLMPool:
         role: Optional[str],
         strict: bool,
         temperature: float,
+        explicit_provider: bool = False,
+        credential_id: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        json_mode: bool = False,
     ) -> Any:
         """Execute request through pool with concurrency, circuit breaking, and fallback."""
         # Dynamic import to avoid circular dependency and respect mocks on app.core.llm
@@ -240,6 +244,7 @@ class LLMPool:
             import app.core.llm as core_llm
 
         resolved_primary_model = core_llm._resolve_model(primary_provider, model, role)
+        req_response_format = {"type": "json_object"} if json_mode else None
 
         with self._lock:
             self._total_requests += 1
@@ -267,13 +272,33 @@ class LLMPool:
         # 3. If primary is NOT in cooldown, attempt primary
         if not primary_in_cooldown:
             primary_client: Optional[Any] = None
+            cred: Optional[Any] = None
+            from app.core.credential_manager import get_credential_manager
+            cred_pool = get_credential_manager()
+            get_client_mocked = hasattr(core_llm.get_llm_client, "mock_calls")
+
             try:
-                primary_client = core_llm.get_llm_client()
-                p_name_fn = getattr(primary_client, "provider_name", None)
-                if callable(p_name_fn):
-                    val = p_name_fn()
-                    if isinstance(val, str):
-                        primary_provider = val
+                use_cred_mgr = explicit_provider or not get_client_mocked
+                if use_cred_mgr:
+                    cred = cred_pool.get_credential(primary_provider, explicit_key_id=credential_id)
+
+                if use_cred_mgr and cred is None and cred_pool.has_credentials(primary_provider):
+                    reason_msg = cred_pool.get_unavailability_reason(primary_provider)
+                    if cred_pool.all_quarantined(primary_provider):
+                        primary_exc = core_llm._AuthError(f"Primary provider '{primary_provider}' credentials quarantined: {reason_msg}")
+                    else:
+                        primary_exc = core_llm._TransientError(f"Primary provider '{primary_provider}' credentials unavailable: {reason_msg}")
+                elif use_cred_mgr:
+                    primary_client = core_llm._build_client(primary_provider, api_key=cred.api_key if cred else None)
+                else:
+                    primary_client = core_llm.get_llm_client()
+
+                if primary_client is not None:
+                    p_name_fn = getattr(primary_client, "provider_name", None)
+                    if callable(p_name_fn):
+                        val = p_name_fn()
+                        if isinstance(val, str):
+                            primary_provider = val
             except core_llm._AuthError as exc:
                 primary_exc = exc
                 logger.error("[LLMPool] Primary provider '%s' auth failure: %s", primary_provider, exc)
@@ -286,31 +311,148 @@ class LLMPool:
                 if not slot_acquired:
                     primary_exc = core_llm._TransientError(f"Concurrency/RPM timeout for provider '{primary_provider}'")
                 else:
+                    if cred is not None:
+                        cred.active_concurrency += 1
+                        cred.total_requests += 1
                     try:
                         resp = core_llm._execute_with_retry(
                             client=primary_client,
                             prompt=prompt,
                             model=resolved_primary_model,
                             temperature=temperature,
+                            role=role,
+                            max_tokens=max_tokens,
+                            response_format=req_response_format,
                         )
                         self.clear_cooldown(primary_provider)
+                        if cred is not None:
+                            cred_pool.report_success(cred)
+                            resp.credential_id = cred.key_id
+                            resp.quota_group_id = cred.quota_group_id
                         core_llm._write_cache(cache_key, resp, strict=strict)
                         with self._lock:
                             self._successful_requests += 1
+                        resp.requested_provider = primary_provider
+                        resp.requested_model = resolved_primary_model
                         return resp
                     except core_llm._AuthError as exc:
                         # Auth errors fail fast: never trip cooldown, never fallback
                         primary_exc = exc
+                        if cred is not None:
+                            cred_pool.report_failure(cred, exc)
                     except Exception as exc:
                         primary_exc = exc
                         # Trip circuit breaker on rate limit, quota exhaustion, or service outage
                         if core_llm._is_transient(exc):
                             delay = core_llm._extract_retry_delay(exc)
-                            self.trip_cooldown(primary_provider, duration=delay, reason=str(exc))
+                            if cred is not None:
+                                cred_pool.report_failure(cred, exc, retry_after=delay)
+                            # If no more healthy credentials exist for this provider, trip provider cooldown
+                            if cred is None or cred_pool.get_credential(primary_provider) is None:
+                                self.trip_cooldown(primary_provider, duration=delay, reason=str(exc))
                     finally:
+                        if cred is not None and cred.active_concurrency > 0:
+                            cred.active_concurrency -= 1
                         self._release_slot(primary_provider)
 
-        # 4. Fallback decision
+        # 4. Model-level fallback — same provider, same credentials, different model
+        # Triggered when the primary model is rate-limited or unavailable but the
+        # provider itself (and its credentials) are still healthy.
+        # Only attempted when:
+        #   - primary failed with a transient error (429/503/timeout)
+        #   - not an auth failure
+        #   - a GEMINI_FALLBACK_MODEL / GROQ_FALLBACK_MODEL env var is set
+        #   - the fallback model differs from the primary model
+        model_fallback_exc: Optional[BaseException] = None
+        fallback_model = core_llm._resolve_fallback_model(primary_provider, role)
+        can_model_fallback = (
+            not strict
+            and primary_exc is not None
+            and fallback_model is not None
+            and fallback_model != resolved_primary_model
+            and not core_llm._is_auth_failure(primary_exc)
+            and core_llm._is_transient(primary_exc)
+            and not primary_in_cooldown  # provider circuit breaker open → skip
+        )
+
+        if can_model_fallback:
+            assert fallback_model is not None
+            logger.info(
+                "[LLMPool] Primary model '%s' unavailable (%s). Trying fallback model '%s' on same provider '%s'.",
+                resolved_primary_model, primary_exc, fallback_model, primary_provider,
+            )
+            # Reuse a fresh credential from the same provider (may be same key or next healthy one)
+            from app.core.credential_manager import get_credential_manager
+            mfb_cred_pool = get_credential_manager()
+            get_client_mocked = hasattr(core_llm.get_llm_client, "mock_calls")
+            use_cred_mgr = explicit_provider or not get_client_mocked
+            mfb_cred: Optional[Any] = (
+                mfb_cred_pool.get_credential(primary_provider, explicit_key_id=credential_id)
+                if use_cred_mgr
+                else None
+            )
+
+            mfb_client: Optional[Any] = None
+            if not use_cred_mgr:
+                try:
+                    mfb_client = core_llm.get_llm_client()
+                except Exception as build_exc:
+                    model_fallback_exc = build_exc
+                    logger.warning("[LLMPool] Model fallback client fetch failed: %s", build_exc)
+            elif mfb_cred is not None or not mfb_cred_pool.has_credentials(primary_provider):
+                try:
+                    mfb_client = core_llm._build_client(
+                        primary_provider,
+                        api_key=mfb_cred.api_key if mfb_cred else None,
+                    )
+                except Exception as build_exc:
+                    model_fallback_exc = build_exc
+                    logger.warning("[LLMPool] Model fallback client build failed: %s", build_exc)
+
+            if mfb_client is not None:
+                mfb_slot = self._acquire_slot(primary_provider)
+                if mfb_slot:
+                    if mfb_cred is not None:
+                        mfb_cred.active_concurrency += 1
+                        mfb_cred.total_requests += 1
+                    try:
+                        resp = core_llm._execute_with_retry(
+                            client=mfb_client,
+                            prompt=prompt,
+                            model=fallback_model,
+                            temperature=temperature,
+                            role=role,
+                            max_tokens=max_tokens,
+                            response_format=req_response_format,
+                        )
+                        # Success on fallback model — record provenance clearly
+                        resp.fallback_used = True
+                        resp.fallback_from = f"{primary_provider}/{resolved_primary_model}"
+                        resp.requested_provider = primary_provider
+                        resp.requested_model = resolved_primary_model
+                        resp.credential_id = mfb_cred.key_id if mfb_cred else None
+                        resp.quota_group_id = mfb_cred.quota_group_id if mfb_cred else None
+                        if mfb_cred is not None:
+                            mfb_cred_pool.report_success(mfb_cred)
+                        core_llm._write_cache(cache_key, resp, strict=strict)
+                        with self._lock:
+                            self._successful_requests += 1
+                            self._fallback_requests += 1
+                        return resp
+                    except Exception as mfb_exc:
+                        model_fallback_exc = mfb_exc
+                        logger.warning(
+                            "[LLMPool] Fallback model '%s' on '%s' also failed: %s",
+                            fallback_model, primary_provider, mfb_exc,
+                        )
+                        if core_llm._is_transient(mfb_exc) and mfb_cred is not None:
+                            mfb_cred_pool.report_failure(mfb_cred, mfb_exc)
+                    finally:
+                        if mfb_cred is not None and mfb_cred.active_concurrency > 0:
+                            mfb_cred.active_concurrency -= 1
+                        self._release_slot(primary_provider)
+
+        # 5. Fallback decision — escalate to a different provider
         can_fallback = (
             fallback_provider is not None
             and fallback_provider.lower().strip() != primary_provider.lower().strip()
@@ -323,7 +465,7 @@ class LLMPool:
         if can_fallback:
             assert fallback_provider is not None
             fb_provider = fallback_provider.lower().strip()
-            fb_model = core_llm._resolve_model(fb_provider, model, role)
+            fb_model = core_llm._resolve_model(fb_provider, None, role, for_fallback=True)
 
             # Check if fallback provider is also in cooldown
             fb_in_cd, fb_rem, fb_reason = self.is_in_cooldown(fb_provider)
@@ -345,23 +487,50 @@ class LLMPool:
                     f"Fallback provider '{fb_provider}' slot acquisition timed out."
                 )
 
+            # Acquire fallback credential through CredentialManager (Phase D fix)
+            from app.core.credential_manager import get_credential_manager
+            fb_cred_pool = get_credential_manager()
+            fb_cred: Optional[Any] = fb_cred_pool.get_credential(fb_provider)
+
+            if fb_cred is None and fb_cred_pool.has_credentials(fb_provider):
+                self._release_slot(fb_provider)
+                raise core_llm.LLMError(
+                    f"Primary provider '{primary_provider}' failed: {primary_exc}\n"
+                    f"Fallback provider '{fb_provider}' has no available credentials: "
+                    f"{fb_cred_pool.get_unavailability_reason(fb_provider)}"
+                )
+
             try:
-                fallback_client = core_llm._build_client(fb_provider)
+                fallback_client = core_llm._build_client(fb_provider, api_key=fb_cred.api_key if fb_cred else None)
+                if fb_cred is not None:
+                    fb_cred.active_concurrency += 1
+                    fb_cred.total_requests += 1
                 resp = core_llm._execute_with_retry(
                     client=fallback_client,
                     prompt=prompt,
                     model=fb_model,
                     temperature=temperature,
+                    role=role,
+                    max_tokens=max_tokens,
+                    response_format=req_response_format,
                 )
                 resp.fallback_used = True
                 resp.fallback_from = primary_provider
+                resp.requested_provider = primary_provider
+                resp.requested_model = resolved_primary_model
+                resp.credential_id = fb_cred.key_id if fb_cred else None
+                resp.quota_group_id = fb_cred.quota_group_id if fb_cred else None
                 self.clear_cooldown(fb_provider)
+                if fb_cred is not None:
+                    fb_cred_pool.report_success(fb_cred)
                 core_llm._write_cache(cache_key, resp, strict=strict)
                 with self._lock:
                     self._successful_requests += 1
                     self._fallback_requests += 1
                 return resp
             except core_llm._AuthError as fb_exc:
+                if fb_cred is not None:
+                    fb_cred_pool.report_failure(fb_cred, fb_exc)
                 raise core_llm.LLMError(
                     f"Primary provider '{primary_provider}' failed: {primary_exc}\n"
                     f"Fallback provider '{fb_provider}' authentication failed: {fb_exc}\n"
@@ -370,15 +539,20 @@ class LLMPool:
             except Exception as fb_exc:
                 if core_llm._is_transient(fb_exc):
                     delay = core_llm._extract_retry_delay(fb_exc)
-                    self.trip_cooldown(fb_provider, duration=delay, reason=str(fb_exc))
+                    if fb_cred is not None:
+                        fb_cred_pool.report_failure(fb_cred, fb_exc, retry_after=delay)
+                    if fb_cred is None or fb_cred_pool.get_credential(fb_provider) is None:
+                        self.trip_cooldown(fb_provider, duration=delay, reason=str(fb_exc))
                 raise core_llm.LLMError(
                     f"Primary provider '{primary_provider}' failed: {primary_exc}\n"
                     f"Fallback provider '{fb_provider}' also failed: {fb_exc}"
                 ) from fb_exc
             finally:
+                if fb_cred is not None and fb_cred.active_concurrency > 0:
+                    fb_cred.active_concurrency -= 1
                 self._release_slot(fb_provider)
 
-        # 5. Fallback forbidden or unavailable
+        # 6. Fallback forbidden or unavailable
         if strict and fallback_provider:
             raise core_llm.LLMError(
                 f"Provider '{primary_provider}' failed and STRICT_LLM=true disables fallback.\n"

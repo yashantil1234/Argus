@@ -37,6 +37,139 @@ class VerificationStatus(str, Enum):
     UNCERTAIN = "uncertain"  # evidence is insufficient to decide
 
 
+class TaskStatus(str, Enum):
+    PENDING = "pending"
+    ASSIGNED = "assigned"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+    CANCELLED = "cancelled"
+
+
+class TaskType(str, Enum):
+    PLANNING = "planning"
+    WEB_RESEARCH = "web_research"
+    DOCUMENT_EXTRACTION = "document_extraction"
+    CLAIM_EXTRACTION = "claim_extraction"
+    EVIDENCE_ANALYSIS = "evidence_analysis"
+    CROSS_MODEL_REVIEW = "cross_model_review"
+    VERIFICATION = "verification"
+    REPORT_WRITING = "report_writing"
+
+
+class ReviewOutcome(str, Enum):
+    SUPPORTS = "supports"
+    CHALLENGES = "challenges"
+    MIXED = "mixed"
+    INCONCLUSIVE = "inconclusive"
+    ACCEPT_FOR_VERIFICATION = "accept_for_verification"
+    REQUEST_MORE_EVIDENCE = "request_more_evidence"
+    FLAG_FOR_HUMAN_REVIEW = "flag_for_human_review"
+    IDENTIFY_CONTRADICTION = "identify_contradiction"
+
+
+class ReviewStatus(str, Enum):
+    COMPLETED = "completed"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+
+
+class ModelInvocation(BaseModel):
+    """Requested versus actual model invocation metadata; contains no secret."""
+    invocation_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    session_id: Optional[str] = None
+    task_id: Optional[str] = None
+    agent_id: Optional[str] = None
+    requested_provider: Optional[str] = None
+    requested_model: Optional[str] = None
+    actual_provider: Optional[str] = None
+    actual_model: Optional[str] = None
+    credential_id: Optional[str] = None
+    quota_group_id: Optional[str] = None
+    started_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+    latency_s: Optional[float] = None
+    token_usage: Optional[dict[str, Any]] = None
+    fallback_used: bool = False
+    fallback_from: Optional[str] = None
+    fallback_reason: Optional[str] = None
+    retry_count: int = 0
+    status: str = "completed"
+    error_class: Optional[str] = None
+
+
+class ResearchTask(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    task_id: Optional[str] = None
+    session_id: Optional[str] = None
+    parent_task_id: Optional[str] = None
+    task_type: TaskType = TaskType.DOCUMENT_EXTRACTION
+    index: int = 0
+    research_question: Optional[str] = None
+    subquestion: Optional[str] = None
+    assigned_agent: Optional[str] = None
+    assigned_provider: str = "gemini"
+    assigned_model: Optional[str] = None
+    credential_id: Optional[str] = None
+    quota_group_id: Optional[str] = None
+    source_id: Optional[str] = None
+    source_title: Optional[str] = None
+    status: TaskStatus = TaskStatus.PENDING
+    priority: int = 1
+    retry_count: int = 0
+    invocation: Optional[ModelInvocation] = None
+    started_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+    error: Optional[str] = None
+    error_code: Optional[str] = None
+    source_ids: List[str] = Field(default_factory=list)
+    evidence_ids: List[str] = Field(default_factory=list)
+    claim_ids: List[str] = Field(default_factory=list)
+    result_ids: List[str] = Field(default_factory=list)
+    contributing_task_ids: List[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def sync_task_id(self) -> "ResearchTask":
+        if not self.task_id:
+            self.task_id = self.id
+        elif not self.id:
+            self.id = self.task_id
+        return self
+
+
+class CrossModelReview(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    review_id: Optional[str] = None
+    session_id: Optional[str] = None
+    claim_id: str
+    evidence_ids: List[str] = Field(default_factory=list)
+    supporting_evidence_ids: List[str] = Field(default_factory=list)
+    research_task_id: Optional[str] = None
+    related_task_ids: List[str] = Field(default_factory=list)
+    producer_provider: Optional[str] = None
+    producer_model: Optional[str] = None
+    reviewer_provider: Optional[str] = None
+    reviewer_model: Optional[str] = None
+    selection_reason: str = "diagnostic sample"
+    issue_type: Optional[str] = None
+    review_comment: Optional[str] = None
+    recommended_action: Optional[str] = None
+    invocation: Optional[ModelInvocation] = None
+    outcome: Optional[ReviewOutcome] = None
+    rationale: str = ""
+    status: ReviewStatus = ReviewStatus.SKIPPED
+    error_code: Optional[str] = None
+
+    @model_validator(mode="after")
+    def sync_review_id(self) -> "CrossModelReview":
+        if not self.review_id:
+            self.review_id = self.id
+        if not self.supporting_evidence_ids and self.evidence_ids:
+            self.supporting_evidence_ids = list(self.evidence_ids)
+        return self
+
+
 class ResearchQuestion(BaseModel):
     """Initial research question posed to ARGUS."""
 
@@ -84,6 +217,7 @@ class Source(BaseModel):
     page_text: Optional[str] = None
     content_hash: Optional[str] = None
     retrieved_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    contributor_task_ids: List[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def auto_hash_content(self) -> "Source":
@@ -113,6 +247,7 @@ class Evidence(BaseModel):
     end_time: Optional[float] = None                      # timestamp in seconds for audio/video
     is_verbatim: bool = True                              # verified deterministically
     match_score: float = Field(default=1.0, ge=0.0, le=1.0)
+    contributor_task_ids: List[str] = Field(default_factory=list)
 
 
 class Claim(BaseModel):
@@ -130,6 +265,7 @@ class Claim(BaseModel):
     claim_text: str
     evidence_ids: List[str] = Field(default_factory=list)  # FK list → Evidence.id
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    contributor_task_ids: List[str] = Field(default_factory=list)
 
 
 class ResearchResult(BaseModel):
@@ -150,6 +286,8 @@ class ResearchResult(BaseModel):
     claims: List[Claim] = Field(default_factory=list)
     quote_fidelity: float = Field(default=1.0, ge=0.0, le=1.0)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    tasks: List[ResearchTask] = Field(default_factory=list)
+    cross_model_reviews: List[CrossModelReview] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def compute_quote_fidelity(self) -> "ResearchResult":

@@ -154,9 +154,9 @@ class TestLLMPoolCircuitBreaker:
         monkeypatch.setenv("STRICT_LLM", "true")
 
         pool = get_llm_pool()
-        # Set short expired cooldown
+        # Set a very short expired cooldown and wait long enough to guarantee expiry
         pool.trip_cooldown("groq", duration=0.001, reason="Short test cooldown")
-        time.sleep(0.01)  # Allow cooldown to expire
+        time.sleep(0.05)  # 50ms >> 1ms cooldown — guarantees expiry on all systems
 
         mock_client = MagicMock(spec=BaseLLMClient)
         mock_client.provider_name.return_value = "groq"

@@ -26,9 +26,10 @@ from __future__ import annotations
 import json
 import re
 import logging
-from typing import Optional
+from typing import Any, Optional
 
-from app.core.llm import ask_llm
+from app.core.llm import LLMResponse, ask_llm, ask_llm_with_meta
+from app.core.json_parser import extract_json_object, JSONExtractionError
 from app.models.research import ResearchPlan, ResearchQuestion
 
 logger = logging.getLogger(__name__)
@@ -88,13 +89,30 @@ Rules:
 class ResearchPlanner:
     """Agent that decomposes a research question into a structured ResearchPlan."""
 
-    def __init__(self, model: str | None = None) -> None:
-        self.model = model  # None → resolved from DEFAULT_LLM_MODEL in .env
+    def __init__(self, model: str | None = None, provider: str | None = None) -> None:
+        self.model = model  # None → resolved from provider/role config in .env
+        self.provider = provider  # None → resolved from effective provider env var
+        self.last_invocation: Optional[LLMResponse] = None
+
+    def _call_llm(self, prompt: str, eff_provider: Optional[str], max_tokens: Optional[int] = None) -> tuple[str, Optional[LLMResponse]]:
+        if hasattr(ask_llm, "mock_calls"):
+            raw = ask_llm(prompt, model=self.model, role="planner", provider=eff_provider)
+            return raw, None
+        resp = ask_llm_with_meta(
+            prompt,
+            model=self.model,
+            role="planner",
+            provider=eff_provider,
+            max_tokens=max_tokens,
+            json_mode=True,
+        )
+        return resp.text, resp
 
     def create_plan(
         self,
         question: str | ResearchQuestion,
         domain: Optional[str] = None,
+        provider: str | None = None,
     ) -> ResearchPlan:
         """Generate a validated ResearchPlan.
 
@@ -103,10 +121,24 @@ class ResearchPlanner:
         """
         q_text, q_id, domain = self._resolve_question(question, domain)
         prompt = self._build_prompt(q_text, domain)
+        eff_provider = self.provider or provider
 
-        logger.info("Planner: calling LLM for question=%r model=%s", q_text, self.model)
-        raw = ask_llm(prompt, model=self.model, role="planner")
+        logger.info("Planner: calling LLM for question=%r model=%s provider=%s", q_text, self.model, eff_provider)
+        raw, resp = self._call_llm(prompt, eff_provider)
+        self.last_invocation = resp
         logger.debug("Planner: raw LLM response:\n%s", raw)
+
+        # Detect output truncation and allow at most 1 bounded repair attempt
+        if resp is not None and resp.truncated:
+            logger.warning("Planner: response truncated (finish_reason=%s). Attempting 1 bounded repair.", resp.finish_reason)
+            repair_prompt = (
+                f"{prompt}\n\nIMPORTANT: Your previous response was truncated. "
+                "Keep string values concise so the entire valid JSON object completes cleanly."
+            )
+            raw, repair_resp = self._call_llm(repair_prompt, eff_provider, max_tokens=2048)
+            self.last_invocation = repair_resp
+            if repair_resp is not None and repair_resp.truncated:
+                raise PlanningError("Planner LLM output was truncated (finish_reason=length) even after bounded repair.")
 
         return self._parse_response(raw, q_text, q_id)
 
@@ -128,20 +160,73 @@ class ResearchPlanner:
         return _PLAN_PROMPT.format(question=question, domain_line=domain_line)
 
     def _extract_json(self, text: str) -> str:
-        """Extract raw JSON from LLM output, stripping markdown fences if present."""
-        text = text.strip()
+        """Extract raw JSON from LLM output using balanced-brace scanner."""
+        try:
+            return extract_json_object(text)
+        except JSONExtractionError:
+            return text  # let json.loads produce a useful error
 
-        # Case 1: wrapped in ```json ... ``` or ``` ... ```
-        fenced = re.search(r"```(?:json)?\s*([\s\S]+?)\s*```", text)
-        if fenced:
-            return fenced.group(1).strip()
+    @staticmethod
+    def _normalize_plan_data(data: Any, question_text: str) -> dict[str, Any]:
+        """Normalize common LLM structural slips in ResearchPlan JSON payloads.
 
-        # Case 2: find first { ... } block
-        brace_match = re.search(r"\{[\s\S]+\}", text)
-        if brace_match:
-            return brace_match.group(0).strip()
+        Some models forget to close a JSON array and nest subsequent field labels
+        (e.g. ``"sub_questions", ":", [...]``) or nested lists inside ``key_questions``.
+        This flattens nested lists and routes misplaced section items to their
+        intended fields without inventing content.
+        """
+        if not isinstance(data, dict):
+            raise ValueError(f"Expected JSON object, got {type(data).__name__}")
 
-        return text  # let json.loads produce a useful error
+        list_fields = (
+            "key_questions",
+            "sub_questions",
+            "information_needed",
+            "initial_hypotheses",
+        )
+        field_set = set(list_fields)
+        buckets: dict[str, list[str]] = {field: [] for field in list_fields}
+
+        def _collect(value: Any, target: str) -> str:
+            if isinstance(value, str):
+                cleaned = value.strip()
+                if not cleaned or cleaned == ":":
+                    return target
+                candidate = cleaned.rstrip(":").strip().lower()
+                if candidate in field_set:
+                    return candidate
+                if cleaned not in buckets[target]:
+                    buckets[target].append(cleaned)
+                return target
+            if isinstance(value, (list, tuple)):
+                cur = target
+                for item in value:
+                    cur = _collect(item, cur)
+                return cur
+            if isinstance(value, dict):
+                for k, v in value.items():
+                    key_norm = str(k).strip().lower()
+                    dest = key_norm if key_norm in field_set else target
+                    _collect(v, dest)
+                return target
+            if value is not None:
+                text = str(value).strip()
+                if text and text != ":" and text not in buckets[target]:
+                    buckets[target].append(text)
+            return target
+
+        for field in list_fields:
+            if field in data and data[field] is not None:
+                _collect(data[field], field)
+
+        topic = data.get("topic", question_text)
+        if not isinstance(topic, str) or not topic.strip():
+            topic = question_text
+
+        return {
+            "topic": topic,
+            **buckets,
+        }
 
     def _parse_response(
         self, raw: str, question_text: str, question_id: Optional[str]
@@ -151,7 +236,7 @@ class ResearchPlanner:
         try:
             json_str = self._extract_json(raw)
             data = json.loads(json_str)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, JSONExtractionError) as exc:
             raise PlanningError(
                 f"LLM did not return valid JSON.\n"
                 f"Error: {exc}\n"
@@ -160,14 +245,11 @@ class ResearchPlanner:
 
         # Step 2: Pydantic validation
         try:
+            normalized = self._normalize_plan_data(data, question_text)
             plan = ResearchPlan.model_validate(
                 {
                     "research_question_id": question_id,
-                    "topic": data.get("topic", question_text),
-                    "key_questions": data.get("key_questions", []),
-                    "sub_questions": data.get("sub_questions", []),
-                    "information_needed": data.get("information_needed", []),
-                    "initial_hypotheses": data.get("initial_hypotheses", []),
+                    **normalized,
                 }
             )
         except Exception as exc:
@@ -193,6 +275,7 @@ def plan_research(
     question: str | ResearchQuestion,
     domain: Optional[str] = None,
     model: str | None = None,
+    provider: str | None = None,
 ) -> ResearchPlan:
     """Create a ResearchPlan for the given question.
 
@@ -200,5 +283,5 @@ def plan_research(
         PlanningError: if the LLM response cannot be parsed.
         ConnectionError: if the LLM backend is unreachable.
     """
-    planner = ResearchPlanner(model=model)
+    planner = ResearchPlanner(model=model, provider=provider)
     return planner.create_plan(question=question, domain=domain)

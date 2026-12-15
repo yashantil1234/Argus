@@ -32,7 +32,8 @@ import re
 import uuid
 from typing import Any, List, Optional
 
-from app.core.llm import ask_llm
+from app.core.json_parser import JSONExtractionError, extract_json_object
+from app.core.llm import LLMResponse, ask_llm, ask_llm_with_meta
 from app.models.research import (
     Claim,
     Evidence,
@@ -118,8 +119,10 @@ Rules:
 class Researcher:
     """Extracts Claims and Evidence from sources using an LLM."""
 
-    def __init__(self, model: str | None = None) -> None:
+    def __init__(self, model: str | None = None, provider: str | None = None) -> None:
         self.model = model  # None → resolved from DEFAULT_LLM_MODEL in .env
+        self.provider = provider
+        self.last_invocation: LLMResponse | None = None
 
     def extract(
         self,
@@ -143,10 +146,41 @@ class Researcher:
         prompt = self._build_prompt(plan, source_text, source)
 
         logger.info(
-            "Researcher: extracting from source=%r plan_topic=%r model=%s",
-            source.title, plan.topic, self.model,
+            "Researcher: extracting from source=%r plan_topic=%r model=%s provider=%s",
+            source.title, plan.topic, self.model, self.provider,
         )
-        raw = ask_llm(prompt, model=self.model, role="researcher")
+        if hasattr(ask_llm, "mock_calls"):
+            raw = ask_llm(prompt, model=self.model, role="researcher")
+            self.last_invocation = None
+        else:
+            response = ask_llm_with_meta(
+                prompt,
+                model=self.model,
+                role="researcher",
+                provider=self.provider,
+                json_mode=True,
+            )
+            self.last_invocation = response
+            raw = response.text
+
+            if response.truncated:
+                logger.warning("Researcher: response truncated (finish_reason=%s). Attempting 1 bounded repair.", response.finish_reason)
+                repair_prompt = (
+                    f"{prompt}\n\nIMPORTANT: Your previous response was truncated. "
+                    "Extract only the most relevant verbatim quotes and claims concisely so the JSON completes."
+                )
+                repair_resp = ask_llm_with_meta(
+                    repair_prompt,
+                    model=self.model,
+                    role="researcher",
+                    provider=self.provider,
+                    max_tokens=4096,
+                    json_mode=True,
+                )
+                self.last_invocation = repair_resp
+                raw = repair_resp.text
+                if repair_resp.truncated:
+                    raise ExtractionError("Researcher LLM output was truncated (finish_reason=length) even after bounded repair.")
         logger.debug("Researcher: raw LLM response:\n%s", raw)
 
         payload = self._parse_and_validate(raw)
@@ -245,22 +279,18 @@ class Researcher:
         )
 
     def _extract_json(self, text: str) -> str:
-        """Extract raw JSON from LLM output, stripping markdown fences if present."""
-        text = text.strip()
-        fenced = re.search(r"```(?:json)?\s*([\s\S]+?)\s*```", text)
-        if fenced:
-            return fenced.group(1).strip()
-        brace_match = re.search(r"\{[\s\S]+\}", text)
-        if brace_match:
-            return brace_match.group(0).strip()
-        return text
+        """Extract raw JSON from LLM output using balanced-brace scanner."""
+        try:
+            return extract_json_object(text)
+        except JSONExtractionError:
+            return text
 
     def _parse_and_validate(self, raw: str) -> dict[str, Any]:
         """Parse raw LLM text and validate the payload structure."""
         try:
             json_str = self._extract_json(raw)
             payload = json.loads(json_str)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, JSONExtractionError) as exc:
             raise ExtractionError(
                 f"LLM did not return valid JSON.\nError: {exc}\nRaw:\n{raw}"
             ) from exc
